@@ -1,0 +1,35 @@
+# Local tool metadata
+.codex
+.vscode/
+.idea/
+
+# Build outputs / binaries
+server
+server_asan
+benchmark
+benchmark_asan
+flexql-client
+flexql-server
+parser_test
+src/benchmark
+
+# Generic build directories
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+Makefile
+
+# Runtime database artifacts
+data/tables/*.data
+data/tables/*.schema
+data/wal/*.log
+
+# Temporary files
+*.o
+*.out
+*.tmp
+*.swp
+*.swo
+*~
