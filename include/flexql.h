@@ -5,29 +5,26 @@
 extern "C" {
 #endif
 
-// Error Codes [cite: 214-217]
 #define FLEXQL_OK 0
 #define FLEXQL_ERROR 1
 
-// Opaque structure for the database handle [cite: 113, 114]
+// Opaque client connection handle managed by the API implementation.
 typedef struct FlexQL FlexQL;
 
-// Required Client APIs [cite: 101-111]
-
 /**
- * Establishes a connection to the FlexQL server [cite: 117-120].
- * Returns FLEXQL_OK on success[cite: 126].
+ * Establishes a connection to the FlexQL server.
+ * Returns FLEXQL_OK on success.
  */
 int flexql_open(const char *host, int port, FlexQL **db);
 
 /**
- * Closes connection and releases resources [cite: 128-131].
+ * Closes connection and releases resources.
  */
 int flexql_close(FlexQL *db);
 
 /**
- * Executes an SQL statement[cite: 140, 152].
- * If results exist, invokes the callback for each row[cite: 154].
+ * Executes an SQL statement.
+ * If results exist, invokes the callback for each row.
  */
 int flexql_exec(
     FlexQL *db, 
@@ -38,7 +35,7 @@ int flexql_exec(
 );
 
 /**
- * Frees memory allocated by the API (like error messages) [cite: 206-209].
+ * Frees memory allocated by the API, such as error messages.
  */
 void flexql_free(void *ptr);
 

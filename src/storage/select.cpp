@@ -4,15 +4,20 @@
 #include <chrono>
 #include <algorithm>
 #include <unordered_map> 
+#include <sstream>
+#include <iomanip>
 #include <sys/stat.h> 
 
-// Leaderboard Config: 64KB/256KB/1MB Page Size for Predictive Caching
+// Full-table scans pull data through a shared page cache to reduce repeated
+// pread() calls on large datasets.
 const size_t PAGE_SIZE = 64 * 1024; 
+const size_t STORED_DATETIME_WIDTH = 19;
 
 // Extern reference to the global storage engine instance defined in main.cpp
 extern StorageEngine g_storageEngine;
 
-// Structure to handle Predictive Page Caching
+// PageBuffer provides sequential row reads on top of the shared storage-layer
+// page cache while still allowing rows to span page boundaries.
 struct PageBuffer {
     std::string tableName;
     std::vector<char> data;
@@ -54,6 +59,22 @@ struct PageBuffer {
         }
         return true;
     }
+
+    bool skip(size_t size) {
+        size_t skipped = 0;
+        while (skipped < size) {
+            if (pos >= data.size()) {
+                fill();
+                if (eof) return false;
+            }
+
+            size_t available = data.size() - pos;
+            size_t chunk = std::min(size - skipped, available);
+            pos += chunk;
+            skipped += chunk;
+        }
+        return true;
+    }
 };
 
 // Helper to get file size in bytes
@@ -65,12 +86,78 @@ long getFileSize(const std::string& filename) {
 
 bool evaluateCondition(const std::string& storedVal, const std::string& op, const std::string& queryVal, const std::string& type);
 
+struct PreparedWhereCondition {
+    bool hasWhere = false;
+    bool isNumeric = false;
+    std::string op;
+    std::string queryValue;
+    double numericQueryValue = 0.0;
+};
+
+static bool rowMatchesPreparedWhereByIndex(
+    const std::vector<std::string>& rowValues,
+    const std::vector<std::string>& columnTypes,
+    bool hasWhere,
+    size_t whereIndex,
+    const PreparedWhereCondition& prepared,
+    bool& matches
+);
+
+static bool evaluatePreparedNumeric(double storedNumeric, const PreparedWhereCondition& prepared, bool& matches) {
+    if (prepared.op == "=")  { matches = storedNumeric == prepared.numericQueryValue; return true; }
+    if (prepared.op == ">")  { matches = storedNumeric > prepared.numericQueryValue; return true; }
+    if (prepared.op == "<")  { matches = storedNumeric < prepared.numericQueryValue; return true; }
+    if (prepared.op == ">=") { matches = storedNumeric >= prepared.numericQueryValue; return true; }
+    if (prepared.op == "<=") { matches = storedNumeric <= prepared.numericQueryValue; return true; }
+    if (prepared.op == "!=") { matches = storedNumeric != prepared.numericQueryValue; return true; }
+    matches = false;
+    return true;
+}
+
 /**
  * Helper function to clean quotes and whitespace from strings.
  */
 std::string cleanString(std::string s) {
     s.erase(std::remove(s.begin(), s.end(), '\''), s.end());
     return s;
+}
+
+static std::string formatDoubleCompact(double value) {
+    std::ostringstream out;
+    out << std::setprecision(15) << value;
+    std::string text = out.str();
+    size_t dotPos = text.find('.');
+    if (dotPos != std::string::npos) {
+        while (!text.empty() && text.back() == '0') {
+            text.pop_back();
+        }
+        if (!text.empty() && text.back() == '.') {
+            text.pop_back();
+        }
+    }
+    if (text.empty()) {
+        return "0";
+    }
+    return text;
+}
+
+static std::string normalizeLookupValue(const std::string& value, const std::string& type) {
+    std::string cleaned = cleanString(value);
+    if (type == "INT") {
+        try {
+            return std::to_string(std::stoll(cleaned));
+        } catch (...) {
+            return cleaned;
+        }
+    }
+    if (type == "DECIMAL") {
+        try {
+            return formatDoubleCompact(std::stod(cleaned));
+        } catch (...) {
+            return cleaned;
+        }
+    }
+    return cleaned;
 }
 
 static std::string normalizeColumnName(const std::string& columnName) {
@@ -96,39 +183,6 @@ static bool findColumnIndex(
     }
 
     return false;
-}
-
-static bool emitProjectedRow(
-    const ParsedQuery& query,
-    const std::vector<std::string>& rowValues,
-    const std::vector<std::string>& columnNames,
-    int (*callback)(void*, int, char**, char**),
-    void* arg
-) {
-    if (!callback) {
-        return true;
-    }
-
-    std::vector<char*> filteredVals;
-    std::vector<char*> filteredNames;
-
-    if (query.columns.empty()) {
-        for (size_t i = 0; i < rowValues.size(); ++i) {
-            filteredVals.push_back(const_cast<char*>(rowValues[i].c_str()));
-            filteredNames.push_back(const_cast<char*>(columnNames[i].c_str()));
-        }
-    } else {
-        for (const auto& requestedCol : query.columns) {
-            size_t columnIndex = 0;
-            if (!findColumnIndex(columnNames, requestedCol, columnIndex)) {
-                return false;
-            }
-            filteredVals.push_back(const_cast<char*>(rowValues[columnIndex].c_str()));
-            filteredNames.push_back(const_cast<char*>(columnNames[columnIndex].c_str()));
-        }
-    }
-
-    return callback(arg, (int)filteredVals.size(), filteredVals.data(), filteredNames.data()) != 1;
 }
 
 static bool resolveProjectionIndices(
@@ -212,25 +266,141 @@ static bool rowMatchesWhereByIndex(
     return true;
 }
 
-static bool rowMatchesWhere(
+static PreparedWhereCondition buildPreparedWhereCondition(
     const ParsedQuery& query,
-    const std::vector<std::string>& rowValues,
-    const std::vector<std::string>& columnNames,
     const std::vector<std::string>& columnTypes,
-    bool& matches
+    bool hasWhere,
+    size_t whereIndex
 ) {
-    matches = true;
-    if (query.whereColumn.empty()) {
+    PreparedWhereCondition prepared;
+    prepared.hasWhere = hasWhere;
+    if (!hasWhere) {
+        return prepared;
+    }
+
+    prepared.op = query.whereOp;
+    prepared.queryValue = cleanString(query.whereValue);
+    const std::string& type = columnTypes[whereIndex];
+    if (type == "DECIMAL" || type == "INT") {
+        try {
+            prepared.numericQueryValue = std::stod(prepared.queryValue);
+            prepared.isNumeric = true;
+        } catch (...) {
+            prepared.isNumeric = false;
+        }
+    }
+
+    return prepared;
+}
+
+static int compareTypedValues(const std::string& leftValue, const std::string& rightValue, const std::string& type) {
+    std::string left = cleanString(leftValue);
+    std::string right = cleanString(rightValue);
+
+    if (type == "DECIMAL" || type == "INT") {
+        try {
+            double leftNumeric = std::stod(left);
+            double rightNumeric = std::stod(right);
+            if (leftNumeric < rightNumeric) return -1;
+            if (leftNumeric > rightNumeric) return 1;
+            return 0;
+        } catch (...) {
+        }
+    }
+
+    if (left < right) return -1;
+    if (left > right) return 1;
+    return 0;
+}
+
+static bool emitJoinedRow(
+    const std::vector<std::string>& leftRow,
+    const std::vector<std::string>& rightRow,
+    const std::vector<std::string>& combinedTypes,
+    const std::vector<std::string>& combinedNames,
+    const std::vector<size_t>& projectionIndices,
+    bool hasWhere,
+    size_t whereIndex,
+    const PreparedWhereCondition& preparedWhere,
+    int (*callback)(void*, int, char**, char**),
+    void* arg
+) {
+    std::vector<std::string> combinedVals;
+    combinedVals.reserve(leftRow.size() + rightRow.size());
+    combinedVals.insert(combinedVals.end(), leftRow.begin(), leftRow.end());
+    combinedVals.insert(combinedVals.end(), rightRow.begin(), rightRow.end());
+
+    bool matches = true;
+    if (!rowMatchesPreparedWhereByIndex(combinedVals, combinedTypes, hasWhere, whereIndex, preparedWhere, matches)) {
+        return false;
+    }
+    if (!matches) {
         return true;
     }
 
-    size_t whereIndex = 0;
-    if (!findColumnIndex(columnNames, query.whereColumn, whereIndex)) {
-        return false;
+    return emitProjectedRowByIndex(combinedVals, combinedNames, projectionIndices, callback, arg);
+}
+
+static bool rowMatchesPreparedWhereByIndex(
+    const std::vector<std::string>& rowValues,
+    const std::vector<std::string>& columnTypes,
+    bool hasWhere,
+    size_t whereIndex,
+    const PreparedWhereCondition& prepared,
+    bool& matches
+) {
+    matches = true;
+    if (!hasWhere) {
+        return true;
     }
 
-    matches = evaluateCondition(rowValues[whereIndex], query.whereOp, query.whereValue, columnTypes[whereIndex]);
+    std::string stored = cleanString(rowValues[whereIndex]);
+    const std::string& type = columnTypes[whereIndex];
+    if (prepared.isNumeric && (type == "DECIMAL" || type == "INT")) {
+        try {
+            double storedNumeric = std::stod(stored);
+            double queryNumeric = prepared.numericQueryValue;
+            if (prepared.op == "=")  { matches = storedNumeric == queryNumeric; return true; }
+            if (prepared.op == ">")  { matches = storedNumeric > queryNumeric; return true; }
+            if (prepared.op == "<")  { matches = storedNumeric < queryNumeric; return true; }
+            if (prepared.op == ">=") { matches = storedNumeric >= queryNumeric; return true; }
+            if (prepared.op == "<=") { matches = storedNumeric <= queryNumeric; return true; }
+            if (prepared.op == "!=") { matches = storedNumeric != queryNumeric; return true; }
+        } catch (...) {
+        }
+    }
+
+    if (prepared.op == "=")  { matches = stored == prepared.queryValue; return true; }
+    if (prepared.op == ">")  { matches = stored > prepared.queryValue; return true; }
+    if (prepared.op == "<")  { matches = stored < prepared.queryValue; return true; }
+    if (prepared.op == ">=") { matches = stored >= prepared.queryValue; return true; }
+    if (prepared.op == "<=") { matches = stored <= prepared.queryValue; return true; }
+    if (prepared.op == "!=") { matches = stored != prepared.queryValue; return true; }
+    matches = false;
     return true;
+}
+
+static bool emitProjectedValues(
+    const std::vector<std::string>& projectedValues,
+    const std::vector<std::string>& projectedNames,
+    int (*callback)(void*, int, char**, char**),
+    void* arg
+) {
+    if (!callback) {
+        return true;
+    }
+
+    std::vector<char*> filteredVals;
+    std::vector<char*> filteredNames;
+    filteredVals.reserve(projectedValues.size());
+    filteredNames.reserve(projectedNames.size());
+
+    for (size_t i = 0; i < projectedValues.size(); ++i) {
+        filteredVals.push_back(const_cast<char*>(projectedValues[i].c_str()));
+        filteredNames.push_back(const_cast<char*>(projectedNames[i].c_str()));
+    }
+
+    return callback(arg, (int)filteredVals.size(), filteredVals.data(), filteredNames.data()) != 1;
 }
 
 // Helper to load schema into a vector using the storage-layer cache
@@ -242,35 +412,171 @@ std::vector<std::pair<std::string, std::string>> loadSchema(const std::string& t
     return schema;
 }
 
-// Helper to read a single row using the shared cached PageBuffer
-bool readRowBuffered(PageBuffer& buffer, size_t colCount, std::vector<std::string>& row, std::time_t& expiry) {
+static bool readTypedValueBuffered(PageBuffer& buffer, const std::string& type, std::string& outValue) {
+    if (type == "INT") {
+        int64_t numericValue = 0;
+        if (!buffer.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) return false;
+        outValue = std::to_string(numericValue);
+        return true;
+    }
+    if (type == "DECIMAL") {
+        double numericValue = 0.0;
+        if (!buffer.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) return false;
+        outValue = formatDoubleCompact(numericValue);
+        return true;
+    }
+    if (type == "DATETIME") {
+        uint8_t textLength = 0;
+        if (!buffer.read(reinterpret_cast<char*>(&textLength), sizeof(textLength))) return false;
+        char stored[STORED_DATETIME_WIDTH] = {};
+        if (!buffer.read(stored, STORED_DATETIME_WIDTH)) return false;
+        outValue.assign(stored, stored + std::min<size_t>(textLength, STORED_DATETIME_WIDTH));
+        return true;
+    }
+
+    uint32_t len = 0;
+    if (!buffer.read(reinterpret_cast<char*>(&len), sizeof(len))) return false;
+    outValue.assign(len, '\0');
+    if (len > 0 && !buffer.read(&outValue[0], len)) return false;
+    return true;
+}
+
+static bool skipTypedValueBuffered(PageBuffer& buffer, const std::string& type) {
+    if (type == "INT") {
+        return buffer.skip(sizeof(int64_t));
+    }
+    if (type == "DECIMAL") {
+        return buffer.skip(sizeof(double));
+    }
+    if (type == "DATETIME") {
+        return buffer.skip(sizeof(uint8_t) + STORED_DATETIME_WIDTH);
+    }
+
+    uint32_t len = 0;
+    if (!buffer.read(reinterpret_cast<char*>(&len), sizeof(len))) return false;
+    return buffer.skip(len);
+}
+
+static bool readTypedValueFile(std::ifstream& file, const std::string& type, std::string& outValue) {
+    if (type == "INT") {
+        int64_t numericValue = 0;
+        if (!file.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) return false;
+        outValue = std::to_string(numericValue);
+        return true;
+    }
+    if (type == "DECIMAL") {
+        double numericValue = 0.0;
+        if (!file.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) return false;
+        outValue = formatDoubleCompact(numericValue);
+        return true;
+    }
+    if (type == "DATETIME") {
+        uint8_t textLength = 0;
+        if (!file.read(reinterpret_cast<char*>(&textLength), sizeof(textLength))) return false;
+        char stored[STORED_DATETIME_WIDTH] = {};
+        if (!file.read(stored, STORED_DATETIME_WIDTH)) return false;
+        outValue.assign(stored, stored + std::min<size_t>(textLength, STORED_DATETIME_WIDTH));
+        return true;
+    }
+
+    uint32_t len = 0;
+    if (!file.read(reinterpret_cast<char*>(&len), sizeof(len))) return false;
+    outValue.assign(len, '\0');
+    if (len > 0) file.read(&outValue[0], len);
+    return static_cast<bool>(file);
+}
+
+// Full-scan SELECT only materializes projected columns. Numeric WHERE filters
+// are evaluated directly from typed bytes so scans do less string work.
+static bool readProjectedRowBuffered(
+    PageBuffer& buffer,
+    const std::vector<std::string>& columnTypes,
+    const std::vector<int>& projectionSlots,
+    bool hasWhere,
+    size_t whereIndex,
+    const PreparedWhereCondition& preparedWhere,
+    std::vector<std::string>& projectedValues,
+    bool& matches,
+    std::time_t& expiry
+) {
     if (!buffer.read(reinterpret_cast<char*>(&expiry), sizeof(expiry))) return false;
-    row.clear();
-    if (row.capacity() < colCount) {
-        row.reserve(colCount);
+
+    matches = true;
+    for (size_t columnIndex = 0; columnIndex < columnTypes.size(); ++columnIndex) {
+        const std::string& type = columnTypes[columnIndex];
+        const int projectionSlot = projectionSlots[columnIndex];
+        const bool isWhereColumn = hasWhere && columnIndex == whereIndex;
+
+        if (isWhereColumn && preparedWhere.isNumeric && (type == "INT" || type == "DECIMAL")) {
+            if (type == "INT") {
+                int64_t numericValue = 0;
+                if (!buffer.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) return false;
+                if (!evaluatePreparedNumeric(static_cast<double>(numericValue), preparedWhere, matches)) return false;
+                if (projectionSlot >= 0) {
+                    projectedValues[projectionSlot] = std::to_string(numericValue);
+                }
+            } else {
+                double numericValue = 0.0;
+                if (!buffer.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) return false;
+                if (!evaluatePreparedNumeric(numericValue, preparedWhere, matches)) return false;
+                if (projectionSlot >= 0) {
+                    projectedValues[projectionSlot] = formatDoubleCompact(numericValue);
+                }
+            }
+
+            if (!matches) {
+                for (size_t remaining = columnIndex + 1; remaining < columnTypes.size(); ++remaining) {
+                    if (!skipTypedValueBuffered(buffer, columnTypes[remaining])) return false;
+                }
+                return true;
+            }
+            continue;
+        }
+
+        if (!isWhereColumn && projectionSlot < 0) {
+            if (!skipTypedValueBuffered(buffer, type)) return false;
+            continue;
+        }
+
+        std::string decodedValue;
+        if (!readTypedValueBuffered(buffer, type, decodedValue)) return false;
+
+        if (isWhereColumn) {
+            if (!rowMatchesPreparedWhereByIndex(
+                    std::vector<std::string>{decodedValue},
+                    std::vector<std::string>{type},
+                    true,
+                    0,
+                    preparedWhere,
+                    matches)) {
+                return false;
+            }
+            if (!matches) {
+                for (size_t remaining = columnIndex + 1; remaining < columnTypes.size(); ++remaining) {
+                    if (!skipTypedValueBuffered(buffer, columnTypes[remaining])) return false;
+                }
+                return true;
+            }
+        }
+
+        if (projectionSlot >= 0) {
+            projectedValues[projectionSlot] = std::move(decodedValue);
+        }
     }
-    for (size_t i = 0; i < colCount; ++i) {
-        uint32_t len;
-        if (!buffer.read(reinterpret_cast<char*>(&len), sizeof(len))) return false;
-        std::string val(len, ' ');
-        if (len > 0 && !buffer.read(&val[0], len)) return false;
-        row.push_back(val);
-    }
+
     return true;
 }
 
 // Unbuffered readRow (fallback for Index Seeks where predictive caching isn't needed)
-bool readRow(std::ifstream& file, size_t colCount, std::vector<std::string>& row, std::time_t& expiry) {
+bool readRow(std::ifstream& file, const std::vector<std::string>& columnTypes, std::vector<std::string>& row, std::time_t& expiry) {
     if (!file.read(reinterpret_cast<char*>(&expiry), sizeof(expiry))) return false;
     row.clear();
-    if (row.capacity() < colCount) {
-        row.reserve(colCount);
+    if (row.capacity() < columnTypes.size()) {
+        row.reserve(columnTypes.size());
     }
-    for (size_t i = 0; i < colCount; ++i) {
-        uint32_t len;
-        if (!file.read(reinterpret_cast<char*>(&len), sizeof(len))) return false;
-        std::string val(len, ' ');
-        if (len > 0) file.read(&val[0], len);
+    for (size_t i = 0; i < columnTypes.size(); ++i) {
+        std::string val;
+        if (!readTypedValueFile(file, columnTypes[i], val)) return false;
         row.push_back(val);
     }
     return true;
@@ -330,6 +636,8 @@ bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**,
             return false;
         }
     }
+    PreparedWhereCondition basePreparedWhere =
+        buildPreparedWhereCondition(query, baseColumnTypes, baseHasWhere, baseWhereIndex);
 
     // --- JOIN LOGIC (Includes Optimized Hash/Sort-Merge) ---
     if (query.isJoin) {
@@ -358,7 +666,11 @@ bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**,
             std::vector<std::string> rowBuild;
             std::time_t expiryBuild;
 
-            while (readRow(fileBuild, schemaBuild.size(), rowBuild, expiryBuild)) {
+            std::vector<std::string> buildColumnTypes;
+            buildColumnTypes.reserve(schemaBuild.size());
+            for (const auto& col : schemaBuild) buildColumnTypes.push_back(col.second);
+
+            while (readRow(fileBuild, buildColumnTypes, rowBuild, expiryBuild)) {
                 if (expiryBuild < now) continue;
                 hashTable.insert({cleanString(rowBuild[idxBuild]), rowBuild});
             }
@@ -392,7 +704,11 @@ bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**,
                 return false;
             }
 
-            while (readRow(fileProbe, schemaProbe.size(), rowProbe, expiryProbe)) {
+            std::vector<std::string> probeColumnTypes;
+            probeColumnTypes.reserve(schemaProbe.size());
+            for (const auto& col : schemaProbe) probeColumnTypes.push_back(col.second);
+
+            while (readRow(fileProbe, probeColumnTypes, rowProbe, expiryProbe)) {
                 if (expiryProbe < now) continue;
                 auto range = hashTable.equal_range(cleanString(rowProbe[idxProbe]));
                 for (auto it = range.first; it != range.second; ++it) {
@@ -440,23 +756,26 @@ bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**,
             std::vector<std::string> row; std::time_t exp;
             
             std::ifstream fL("data/tables/" + query.tableName + ".data", std::ios::binary);
-            while(readRow(fL, sL.size(), row, exp)) if(exp >= now) tL.push_back(row);
+            std::vector<std::string> leftColumnTypes;
+            leftColumnTypes.reserve(sL.size());
+            for (const auto& col : sL) leftColumnTypes.push_back(col.second);
+            while(readRow(fL, leftColumnTypes, row, exp)) if(exp >= now) tL.push_back(row);
             fL.close();
 
             std::ifstream fR("data/tables/" + query.joinTable + ".data", std::ios::binary);
-            while(readRow(fR, sR.size(), row, exp)) if(exp >= now) tR.push_back(row);
+            std::vector<std::string> rightColumnTypes;
+            rightColumnTypes.reserve(sR.size());
+            for (const auto& col : sR) rightColumnTypes.push_back(col.second);
+            while(readRow(fR, rightColumnTypes, row, exp)) if(exp >= now) tR.push_back(row);
             fR.close();
 
-            auto comparator = [&](const std::vector<std::string>& a, const std::vector<std::string>& b, int idx, const std::string& type) {
-                if (type == "DECIMAL" || type == "INT") {
-                    try { return std::stod(cleanString(a[idx])) < std::stod(cleanString(b[idx])); }
-                    catch (...) { return cleanString(a[idx]) < cleanString(b[idx]); }
-                }
-                return cleanString(a[idx]) < cleanString(b[idx]);
-            };
-
-            std::sort(tL.begin(), tL.end(), [&](auto& a, auto& b){ return comparator(a, b, idxL, sL[idxL].second); });
-            std::sort(tR.begin(), tR.end(), [&](auto& a, auto& b){ return comparator(a, b, idxR, sR[idxR].second); });
+            const std::string& joinType = sL[idxL].second;
+            std::sort(tL.begin(), tL.end(), [&](const auto& a, const auto& b) {
+                return compareTypedValues(a[idxL], b[idxL], joinType) < 0;
+            });
+            std::sort(tR.begin(), tR.end(), [&](const auto& a, const auto& b) {
+                return compareTypedValues(a[idxR], b[idxR], joinType) < 0;
+            });
             std::vector<std::string> cTypes;
             std::vector<std::string> cNames;
             cTypes.reserve(sL.size() + sR.size());
@@ -472,26 +791,61 @@ bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**,
                 !resolveWhereIndex(query, cNames, joinWhereIndex, joinHasWhere)) {
                 return false;
             }
+            PreparedWhereCondition joinPreparedWhere =
+                buildPreparedWhereCondition(query, cTypes, joinHasWhere, joinWhereIndex);
+
+            if (query.joinOp == "<" || query.joinOp == "<=") {
+                size_t firstGreaterOrEqual = 0;
+                for (const auto& rL : tL) {
+                    while (firstGreaterOrEqual < tR.size()) {
+                        int cmp = compareTypedValues(tR[firstGreaterOrEqual][idxR], rL[idxL], joinType);
+                        bool shouldAdvance = (query.joinOp == "<") ? (cmp <= 0) : (cmp < 0);
+                        if (!shouldAdvance) {
+                            break;
+                        }
+                        ++firstGreaterOrEqual;
+                    }
+
+                    for (size_t rightIndex = firstGreaterOrEqual; rightIndex < tR.size(); ++rightIndex) {
+                        if (!emitJoinedRow(rL, tR[rightIndex], cTypes, cNames, joinProjectionIndices,
+                                           joinHasWhere, joinWhereIndex, joinPreparedWhere, callback, arg)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+
+            if (query.joinOp == ">" || query.joinOp == ">=") {
+                size_t matchingPrefix = 0;
+                for (const auto& rL : tL) {
+                    while (matchingPrefix < tR.size()) {
+                        int cmp = compareTypedValues(tR[matchingPrefix][idxR], rL[idxL], joinType);
+                        bool shouldAdvance = (query.joinOp == ">") ? (cmp < 0) : (cmp <= 0);
+                        if (!shouldAdvance) {
+                            break;
+                        }
+                        ++matchingPrefix;
+                    }
+
+                    for (size_t rightIndex = 0; rightIndex < matchingPrefix; ++rightIndex) {
+                        if (!emitJoinedRow(rL, tR[rightIndex], cTypes, cNames, joinProjectionIndices,
+                                           joinHasWhere, joinWhereIndex, joinPreparedWhere, callback, arg)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
 
             for (const auto& rL : tL) {
                 for (const auto& rR : tR) {
-                    if (evaluateCondition(rL[idxL], query.joinOp, rR[idxR], sL[idxL].second)) {
-                        std::vector<std::string> cVals;
-                        cVals.reserve(rL.size() + rR.size());
-                        for(size_t i=0; i<rL.size(); ++i) { cVals.push_back(rL[i]); }
-                        for(size_t i=0; i<rR.size(); ++i) { cVals.push_back(rR[i]); }
-
-                        bool matches = true;
-                        if (!rowMatchesWhereByIndex(query, cVals, cTypes, joinHasWhere, joinWhereIndex, matches)) {
-                            return false;
-                        }
-                        if (!matches) {
-                            continue;
-                        }
-
-                        if (!emitProjectedRowByIndex(cVals, cNames, joinProjectionIndices, callback, arg)) return false;
-                    } else if (query.joinOp == "<" || query.joinOp == "<=") {
-                        if (!comparator(rL, rR, idxR, sR[idxR].second)) break;
+                    if (compareTypedValues(rL[idxL], rR[idxR], joinType) == 0) {
+                        continue;
+                    }
+                    if (!emitJoinedRow(rL, rR, cTypes, cNames, joinProjectionIndices,
+                                       joinHasWhere, joinWhereIndex, joinPreparedWhere, callback, arg)) {
+                        return false;
                     }
                 }
             }
@@ -499,21 +853,19 @@ bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**,
         }
     }
 
-    // --- STANDARD SELECT ---
-    std::ifstream dataFile("data/tables/" + query.tableName + ".data", std::ios::binary);
-    if (!dataFile.is_open()) return false;
-
-    // LEADERBOARD OPTIMIZATION 1: Primary Index Lookup (O(1))
+    // Primary Index Lookup (O(1))
     if (!query.whereColumn.empty() && normalizeColumnName(query.whereColumn) == schema[0].first && query.whereOp == "=") {
-        long offset = g_storageEngine.getOffsetFromIndex(query.tableName, cleanString(query.whereValue));
+        long offset = g_storageEngine.getOffsetFromIndex(query.tableName, normalizeLookupValue(query.whereValue, baseColumnTypes[0]));
         if (offset != -1) {
+            std::ifstream dataFile("data/tables/" + query.tableName + ".data", std::ios::binary);
+            if (!dataFile.is_open()) return false;
             dataFile.seekg(offset);
             std::vector<std::string> rowValues;
             std::time_t expiry;
-            if (readRow(dataFile, schema.size(), rowValues, expiry)) {
+            if (readRow(dataFile, baseColumnTypes, rowValues, expiry)) {
                 if (expiry >= now) {
                     bool matches = true;
-                    if (!rowMatchesWhereByIndex(query, rowValues, baseColumnTypes, baseHasWhere, baseWhereIndex, matches)) {
+                    if (!rowMatchesPreparedWhereByIndex(rowValues, baseColumnTypes, baseHasWhere, baseWhereIndex, basePreparedWhere, matches)) {
                         return false;
                     }
                     if (!matches) {
@@ -528,27 +880,42 @@ bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**,
         return true; 
     }
 
-    // LEADERBOARD OPTIMIZATION 2: Shared LRU cached full scan
+    // Shared LRU cached full scan
+    std::vector<int> projectionSlots(baseColumnTypes.size(), -1);
+    std::vector<std::string> projectedNames;
+    projectedNames.reserve(baseProjectionIndices.size());
+    for (size_t i = 0; i < baseProjectionIndices.size(); ++i) {
+        projectionSlots[baseProjectionIndices[i]] = static_cast<int>(i);
+        projectedNames.push_back(baseColumnNames[baseProjectionIndices[i]]);
+    }
+
     PageBuffer buffer;
     buffer.init(query.tableName);
     buffer.fill();
+    std::vector<std::string> projectedValues(baseProjectionIndices.size());
 
     while (true) {
         std::time_t expiry;
-        std::vector<std::string> rowValues;
-        
-        // Use buffered reader for high-speed sequential scanning
-        if (!readRowBuffered(buffer, schema.size(), rowValues, expiry)) break;
+        bool matches = true;
+        for (std::string& value : projectedValues) {
+            value.clear();
+        }
+
+        if (!readProjectedRowBuffered(
+                buffer,
+                baseColumnTypes,
+                projectionSlots,
+                baseHasWhere,
+                baseWhereIndex,
+                basePreparedWhere,
+                projectedValues,
+                matches,
+                expiry)) break;
 
         if (expiry < now) continue;
 
-        bool matches = true;
-        if (!rowMatchesWhereByIndex(query, rowValues, baseColumnTypes, baseHasWhere, baseWhereIndex, matches)) {
-            return false;
-        }
-
         if (matches && callback) {
-            if (!emitProjectedRowByIndex(rowValues, baseColumnNames, baseProjectionIndices, callback, arg)) {
+            if (!emitProjectedValues(projectedValues, projectedNames, callback, arg)) {
                 return false;
             }
         }

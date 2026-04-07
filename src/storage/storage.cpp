@@ -2,16 +2,22 @@
 #include <iostream>
 #include <chrono>
 #include <mutex>
-#include <regex>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <limits>
 #include <utility>
+#include <sstream>
+#include <iomanip>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 namespace {
+
+constexpr char kBatchWalMagic[] = "FWALB01";
+constexpr size_t kBatchWalMagicSize = sizeof(kBatchWalMagic) - 1;
 
 enum class ColumnTypeKind {
     Int,
@@ -25,6 +31,8 @@ struct ParsedColumnType {
     ColumnTypeKind kind = ColumnTypeKind::Unknown;
     size_t varcharLimit = 0;
 };
+
+constexpr size_t kStoredDateTimeWidth = 19;
 
 std::string toUpperCopy(const std::string& value) {
     std::string upper = value;
@@ -105,25 +113,116 @@ bool isValidInt(const std::string& s) {
     return true;
 }
 
+std::string formatDoubleCompact(double value) {
+    std::ostringstream out;
+    out << std::setprecision(15) << value;
+    std::string text = out.str();
+    size_t dotPos = text.find('.');
+    if (dotPos != std::string::npos) {
+        while (!text.empty() && text.back() == '0') {
+            text.pop_back();
+        }
+        if (!text.empty() && text.back() == '.') {
+            text.pop_back();
+        }
+    }
+    if (text.empty()) {
+        return "0";
+    }
+    return text;
+}
+
+std::string normalizeTypedValueForIndex(const std::string& value, int kindValue) {
+    ColumnTypeKind kind = static_cast<ColumnTypeKind>(kindValue);
+    switch (kind) {
+        case ColumnTypeKind::Int:
+            try {
+                return std::to_string(std::stoll(value));
+            } catch (...) {
+                return value;
+            }
+        case ColumnTypeKind::Decimal:
+            try {
+                return formatDoubleCompact(std::stod(value));
+            } catch (...) {
+                return value;
+            }
+        case ColumnTypeKind::Varchar:
+        case ColumnTypeKind::DateTime:
+        case ColumnTypeKind::Unknown:
+            return value;
+    }
+    return value;
+}
+
 } // namespace
+
+bool syncFD(int fd);
+void resetPendingSyncBytes(std::unordered_map<std::string, size_t>& tablePendingSyncBytes);
+void resetPendingSyncBatches(std::unordered_map<std::string, size_t>& tablePendingSyncBatches);
+template <typename T>
+void appendBinary(std::string& buffer, const T& value);
+
+bool isFixedWidthDigits(const std::string& s, size_t start, size_t count) {
+    if (start + count > s.size()) {
+        return false;
+    }
+    for (size_t i = start; i < start + count; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool shouldAdaptiveSync(size_t pendingBytes, size_t pendingBatches,
+                        std::chrono::steady_clock::time_point lastSyncTime,
+                        size_t byteThreshold, size_t batchThreshold,
+                        std::chrono::milliseconds intervalThreshold) {
+    if (pendingBytes >= byteThreshold) {
+        return true;
+    }
+    if (pendingBatches >= batchThreshold) {
+        return true;
+    }
+    if (intervalThreshold.count() <= 0) {
+        return false;
+    }
+    return (std::chrono::steady_clock::now() - lastSyncTime) >= intervalThreshold;
+}
 
 StorageEngine::StorageEngine() {
     recoverFromWAL();
 }
 
 StorageEngine::~StorageEngine() {
-    if (wal_writer_thread.joinable()) {
-        wal_writer_thread.join();
+    for (auto& entry : tableWriteFDs) {
+        if (entry.second >= 0) {
+            syncFD(entry.second);
+        }
+    }
+    resetPendingSyncBytes(tablePendingSyncBytes);
+    resetPendingSyncBatches(tablePendingSyncBatches);
+
+    for (auto& entry : tableWriteFDs) {
+        if (entry.second >= 0) {
+            ::close(entry.second);
+        }
     }
 
-    for (auto& entry : tableDataStreams) {
-        if (entry.second && entry.second->is_open()) {
-            entry.second->close();
+    for (auto& entry : tableReadFDs) {
+        if (entry.second >= 0) {
+            ::close(entry.second);
         }
+    }
+
+    if (walFD >= 0) {
+        syncFD(walFD);
+        ::close(walFD);
     }
 }
 
-// Helper to validate decimal/int types
+// Validation stays lightweight because it runs inside the insert hot path.
 bool isValidDecimal(const std::string& s) {
     if (s.empty()) return false;
 
@@ -150,11 +249,23 @@ bool isValidDecimal(const std::string& s) {
     return sawDigit;
 }
 
-// Helper to validate datetime format
+// DATETIME accepts YYYY-MM-DD and YYYY-MM-DD HH:MM:SS.
 bool isValidDateTime(const std::string& s) {
-    // Matches YYYY-MM-DD HH:MM:SS or YYYY-MM-DD
-    std::regex datetime_pattern(R"(\d{4}-\d{2}-\d{2}(\s\d{2}:\d{2}:\d{2})?)");
-    return std::regex_match(s, datetime_pattern);
+    if (s.size() != 10 && s.size() != 19) {
+        return false;
+    }
+    if (!isFixedWidthDigits(s, 0, 4) || s[4] != '-' ||
+        !isFixedWidthDigits(s, 5, 2) || s[7] != '-' ||
+        !isFixedWidthDigits(s, 8, 2)) {
+        return false;
+    }
+    if (s.size() == 10) {
+        return true;
+    }
+    return s[10] == ' ' &&
+           isFixedWidthDigits(s, 11, 2) && s[13] == ':' &&
+           isFixedWidthDigits(s, 14, 2) && s[16] == ':' &&
+           isFixedWidthDigits(s, 17, 2);
 }
 
 bool validateValueForType(const std::string& value, const ParsedColumnType& columnType) {
@@ -167,6 +278,180 @@ bool validateValueForType(const std::string& value, const ParsedColumnType& colu
             return columnType.varcharLimit == 0 || value.size() <= columnType.varcharLimit;
         case ColumnTypeKind::DateTime:
             return isValidDateTime(value);
+        case ColumnTypeKind::Unknown:
+            return false;
+    }
+    return false;
+}
+
+bool validateValueForCachedType(const std::string& value, int kindValue, size_t varcharLimit) {
+    ParsedColumnType columnType;
+    columnType.kind = static_cast<ColumnTypeKind>(kindValue);
+    columnType.varcharLimit = varcharLimit;
+    return validateValueForType(value, columnType);
+}
+
+bool parseExpiryTimestamp(const std::string& value, int kindValue, std::time_t& outExpiry) {
+    ColumnTypeKind kind = static_cast<ColumnTypeKind>(kindValue);
+    try {
+        switch (kind) {
+            case ColumnTypeKind::Int:
+                outExpiry = static_cast<std::time_t>(std::stoll(value));
+                return true;
+            case ColumnTypeKind::Decimal:
+                outExpiry = static_cast<std::time_t>(std::stod(value));
+                return true;
+            case ColumnTypeKind::DateTime: {
+                std::tm tm = {};
+                std::istringstream input(value);
+                if (value.size() == 10) {
+                    input >> std::get_time(&tm, "%Y-%m-%d");
+                } else {
+                    input >> std::get_time(&tm, "%Y-%m-%d %H:%M:%S");
+                }
+                if (input.fail()) {
+                    return false;
+                }
+                std::time_t parsed = std::mktime(&tm);
+                if (parsed == static_cast<std::time_t>(-1)) {
+                    return false;
+                }
+                outExpiry = parsed;
+                return true;
+            }
+            case ColumnTypeKind::Varchar:
+            case ColumnTypeKind::Unknown:
+                return false;
+        }
+    } catch (...) {
+        return false;
+    }
+
+    return false;
+}
+
+bool appendTypedValue(std::string& buffer, const std::string& value, int kindValue, size_t varcharLimit) {
+    ParsedColumnType columnType;
+    columnType.kind = static_cast<ColumnTypeKind>(kindValue);
+    columnType.varcharLimit = varcharLimit;
+
+    if (!validateValueForType(value, columnType)) {
+        return false;
+    }
+
+    switch (columnType.kind) {
+        case ColumnTypeKind::Int: {
+            int64_t numericValue = 0;
+            try {
+                numericValue = std::stoll(value);
+            } catch (...) {
+                return false;
+            }
+            appendBinary(buffer, numericValue);
+            return true;
+        }
+        case ColumnTypeKind::Decimal: {
+            double numericValue = 0.0;
+            try {
+                numericValue = std::stod(value);
+            } catch (...) {
+                return false;
+            }
+            appendBinary(buffer, numericValue);
+            return true;
+        }
+        case ColumnTypeKind::DateTime: {
+            uint8_t textLength = static_cast<uint8_t>(value.size());
+            appendBinary(buffer, textLength);
+            buffer.append(value);
+            if (value.size() < kStoredDateTimeWidth) {
+                buffer.append(kStoredDateTimeWidth - value.size(), '\0');
+            }
+            return true;
+        }
+        case ColumnTypeKind::Varchar: {
+            uint32_t length = static_cast<uint32_t>(value.length());
+            appendBinary(buffer, length);
+            buffer.append(value);
+            return true;
+        }
+        case ColumnTypeKind::Unknown:
+            return false;
+    }
+
+    return false;
+}
+
+bool readTypedValue(std::istream& input, int kindValue, size_t varcharLimit, std::string& outValue) {
+    (void)varcharLimit;
+    ColumnTypeKind kind = static_cast<ColumnTypeKind>(kindValue);
+    switch (kind) {
+        case ColumnTypeKind::Int: {
+            int64_t numericValue = 0;
+            if (!input.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) {
+                return false;
+            }
+            outValue = std::to_string(numericValue);
+            return true;
+        }
+        case ColumnTypeKind::Decimal: {
+            double numericValue = 0.0;
+            if (!input.read(reinterpret_cast<char*>(&numericValue), sizeof(numericValue))) {
+                return false;
+            }
+            outValue = formatDoubleCompact(numericValue);
+            return true;
+        }
+        case ColumnTypeKind::DateTime: {
+            uint8_t textLength = 0;
+            if (!input.read(reinterpret_cast<char*>(&textLength), sizeof(textLength))) {
+                return false;
+            }
+            char stored[kStoredDateTimeWidth] = {};
+            if (!input.read(stored, kStoredDateTimeWidth)) {
+                return false;
+            }
+            outValue.assign(stored, stored + std::min<size_t>(textLength, kStoredDateTimeWidth));
+            return true;
+        }
+        case ColumnTypeKind::Varchar: {
+            uint32_t length = 0;
+            if (!input.read(reinterpret_cast<char*>(&length), sizeof(length))) {
+                return false;
+            }
+            outValue.assign(length, '\0');
+            if (length > 0 && !input.read(&outValue[0], length)) {
+                return false;
+            }
+            return true;
+        }
+        case ColumnTypeKind::Unknown:
+            return false;
+    }
+    return false;
+}
+
+bool skipTypedValue(std::istream& input, int kindValue, size_t varcharLimit) {
+    (void)varcharLimit;
+    ColumnTypeKind kind = static_cast<ColumnTypeKind>(kindValue);
+    switch (kind) {
+        case ColumnTypeKind::Int:
+            input.seekg(sizeof(int64_t), std::ios::cur);
+            return static_cast<bool>(input);
+        case ColumnTypeKind::Decimal:
+            input.seekg(sizeof(double), std::ios::cur);
+            return static_cast<bool>(input);
+        case ColumnTypeKind::DateTime:
+            input.seekg(sizeof(uint8_t) + kStoredDateTimeWidth, std::ios::cur);
+            return static_cast<bool>(input);
+        case ColumnTypeKind::Varchar: {
+            uint32_t length = 0;
+            if (!input.read(reinterpret_cast<char*>(&length), sizeof(length))) {
+                return false;
+            }
+            input.seekg(length, std::ios::cur);
+            return static_cast<bool>(input);
+        }
         case ColumnTypeKind::Unknown:
             return false;
     }
@@ -201,29 +486,39 @@ bool writeFully(int fd, const char* data, size_t size) {
     return true;
 }
 
-bool appendWalBufferSync(const std::string& walPath, const std::string& walBuffer) {
-    int fd = ::open(walPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) {
-        return false;
-    }
-
-    bool ok = writeFully(fd, walBuffer.data(), walBuffer.size()) && ::fsync(fd) == 0;
-    ::close(fd);
-    return ok;
+template <typename T>
+void appendBinary(std::string& buffer, const T& value) {
+    buffer.append(reinterpret_cast<const char*>(&value), sizeof(T));
 }
 
-bool fsyncPath(const std::string& path) {
+bool syncFD(int fd) {
+    return fd >= 0 && ::fdatasync(fd) == 0;
+}
+
+bool syncPathFD(const std::string& path) {
     int fd = ::open(path.c_str(), O_WRONLY);
     if (fd < 0) {
         return false;
     }
-
-    bool ok = ::fsync(fd) == 0;
+    bool ok = syncFD(fd);
     ::close(fd);
     return ok;
 }
 
-// Redirects single row inserts to the batch processor for consistent logic
+void resetPendingSyncBytes(std::unordered_map<std::string, size_t>& tablePendingSyncBytes) {
+    for (auto& entry : tablePendingSyncBytes) {
+        entry.second = 0;
+    }
+}
+
+void resetPendingSyncBatches(std::unordered_map<std::string, size_t>& tablePendingSyncBatches) {
+    for (auto& entry : tablePendingSyncBatches) {
+        entry.second = 0;
+    }
+}
+
+// Single-row INSERT uses the same code path as batched INSERT to keep storage,
+// WAL, and index maintenance consistent.
 bool StorageEngine::insertRow(const ParsedQuery& query) {
     if (query.batchValues.empty() && !query.values.empty()) {
         ParsedQuery batchQuery = query;
@@ -233,7 +528,8 @@ bool StorageEngine::insertRow(const ParsedQuery& query) {
     return insertBatch(query);
 }
 
-// LEADERBOARD OPTIMIZATION: High-Throughput Buffered Batch Insertion
+// The batch insert path serializes each row once into the typed on-disk format,
+// appends it to both the WAL and table buffer, then publishes new index offsets.
 bool StorageEngine::insertBatch(const ParsedQuery& query) {
     // 1. Get Table-Level Lock for concurrency
     std::lock_guard<std::mutex> lock(getTableLock(query.tableName));
@@ -249,19 +545,27 @@ bool StorageEngine::insertBatch(const ParsedQuery& query) {
     }
     auto& schema = schemaCache[query.tableName];
     TableInsertMetadata metadataCopy;
-    std::vector<ParsedColumnType> parsedSchemaTypes;
     {
         std::lock_guard<std::mutex> engineLock(engine_mutex);
         auto& metadata = tableInsertMetadata[query.tableName];
-        if (metadata.numericColumnIndices.empty()) {
+        if (metadata.columnTypeKinds.empty()) {
+            metadata.columnTypeKinds.reserve(schema.size());
+            metadata.varcharLimits.reserve(schema.size());
             metadata.numericColumnIndices.reserve(schema.size());
             for (size_t i = 0; i < schema.size(); ++i) {
                 ParsedColumnType columnType = parseColumnType(schema[i].second);
                 if (columnType.kind == ColumnTypeKind::Unknown) {
                     return false;
                 }
+                metadata.columnTypeKinds.push_back(static_cast<int>(columnType.kind));
+                metadata.varcharLimits.push_back(columnType.varcharLimit);
                 if (columnType.kind == ColumnTypeKind::Decimal || columnType.kind == ColumnTypeKind::Int) {
                     metadata.numericColumnIndices.push_back(i);
+                }
+                if (toUpperCopy(schema[i].first) == "EXPIRES_AT") {
+                    metadata.hasExpiryColumn = true;
+                    metadata.expiryColumnIndex = i;
+                    metadata.expiryColumnKind = static_cast<int>(columnType.kind);
                 }
             }
         }
@@ -278,45 +582,46 @@ bool StorageEngine::insertBatch(const ParsedQuery& query) {
 
         metadataCopy = metadata;
     }
-    parsedSchemaTypes.reserve(schema.size());
-    for (const auto& column : schema) {
-        ParsedColumnType columnType = parseColumnType(column.second);
-        if (columnType.kind == ColumnTypeKind::Unknown) {
-            return false;
-        }
-        parsedSchemaTypes.push_back(columnType);
-    }
 
-    // 3. Reuse a persistent append stream for this table across batches.
-    std::ofstream* dataFile = nullptr;
+    // 3. Reuse a persistent append file descriptor for this table across batches.
+    int dataFd = -1;
     {
         std::lock_guard<std::mutex> engineLock(engine_mutex);
-        auto& streamPtr = tableDataStreams[query.tableName];
-        if (!streamPtr) {
-            streamPtr = std::make_unique<std::ofstream>(getTablePath(query.tableName), std::ios::app | std::ios::binary);
+        auto fdIt = tableWriteFDs.find(query.tableName);
+        if (fdIt == tableWriteFDs.end() || fdIt->second < 0) {
+            int fd = ::open(getTablePath(query.tableName).c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd < 0) {
+                return false;
+            }
+            tableWriteFDs[query.tableName] = fd;
+            dataFd = fd;
+        } else {
+            dataFd = fdIt->second;
         }
-        if (!streamPtr || !streamPtr->is_open()) {
-            return false;
-        }
-        dataFile = streamPtr.get();
     }
     // 4. Reuse per-thread buffers across benchmark batches to reduce allocator churn.
     thread_local std::string batchBuffer;
     thread_local std::string walBuffer;
+    thread_local std::string rowBuffer;
     thread_local std::vector<std::pair<std::string, long>> indexEntries;
     batchBuffer.clear();
     walBuffer.clear();
+    rowBuffer.clear();
     indexEntries.clear();
     batchBuffer.reserve(query.batchValues.size() * (sizeof(std::time_t) + schema.size() * (sizeof(uint32_t) + 64)));
     walBuffer.reserve(query.batchValues.size() * (sizeof(uint32_t) * 2 + query.tableName.size() + schema.size() * (sizeof(uint32_t) + 64)));
 
-    auto now = std::chrono::system_clock::now();
-    auto expiry = std::chrono::system_clock::to_time_t(now + std::chrono::hours(24));
     uint32_t tableNameLength = static_cast<uint32_t>(query.tableName.length());
+    uint32_t batchRowCount = static_cast<uint32_t>(query.batchValues.size());
     
-    // 5. Build valid WAL records, table rows, and index updates in one pass.
+    // 5. Build one WAL batch record, table rows, and index updates in one pass.
     long startOffset = metadataCopy.nextDataOffset;
     indexEntries.reserve(query.batchValues.size());
+
+    walBuffer.append(kBatchWalMagic, kBatchWalMagicSize);
+    appendBinary(walBuffer, tableNameLength);
+    walBuffer.append(query.tableName);
+    appendBinary(walBuffer, batchRowCount);
 
     for (const auto& rowValues : query.batchValues) {
         if (rowValues.size() != schema.size()) {
@@ -324,7 +629,7 @@ bool StorageEngine::insertBatch(const ParsedQuery& query) {
         }
 
         for (size_t i = 0; i < rowValues.size(); ++i) {
-            if (!validateValueForType(rowValues[i], parsedSchemaTypes[i])) {
+            if (!validateValueForCachedType(rowValues[i], metadataCopy.columnTypeKinds[i], metadataCopy.varcharLimits[i])) {
                 return false;
             }
         }
@@ -332,42 +637,74 @@ bool StorageEngine::insertBatch(const ParsedQuery& query) {
         // Record the exact offset for the Primary Index
         long currentOffset = startOffset + batchBuffer.size();
 
-        walBuffer.append(reinterpret_cast<const char*>(&tableNameLength), sizeof(tableNameLength));
-        walBuffer.append(query.tableName);
-        walBuffer.append(reinterpret_cast<const char*>(&expiry), sizeof(expiry));
-        uint32_t valueCount = static_cast<uint32_t>(rowValues.size());
-        walBuffer.append(reinterpret_cast<const char*>(&valueCount), sizeof(valueCount));
-        for (const auto& val : rowValues) {
-            uint32_t length = static_cast<uint32_t>(val.length());
-            walBuffer.append(reinterpret_cast<const char*>(&length), sizeof(length));
-            walBuffer.append(val);
+        std::time_t expiry = std::numeric_limits<std::time_t>::max();
+        if (metadataCopy.hasExpiryColumn) {
+            if (!parseExpiryTimestamp(
+                    rowValues[metadataCopy.expiryColumnIndex],
+                    metadataCopy.expiryColumnKind,
+                    expiry)) {
+                return false;
+            }
         }
 
-        // Serialize row into the batchBuffer
-        batchBuffer.append(reinterpret_cast<const char*>(&expiry), sizeof(expiry));
-        for (const auto& val : rowValues) {
-            uint32_t length = static_cast<uint32_t>(val.length());
-            batchBuffer.append(reinterpret_cast<const char*>(&length), sizeof(length));
-            batchBuffer.append(val);
+        rowBuffer.clear();
+        rowBuffer.reserve(sizeof(expiry) + rowValues.size() * 16);
+        appendBinary(rowBuffer, expiry);
+        for (size_t i = 0; i < rowValues.size(); ++i) {
+            if (!appendTypedValue(rowBuffer, rowValues[i], metadataCopy.columnTypeKinds[i], metadataCopy.varcharLimits[i])) {
+                return false;
+            }
         }
+        walBuffer.append(rowBuffer);
+        batchBuffer.append(rowBuffer);
 
         if (!rowValues.empty()) {
-            indexEntries.push_back({rowValues[0], currentOffset});
+            indexEntries.push_back({normalizeTypedValueForIndex(rowValues[0], metadataCopy.columnTypeKinds[0]), currentOffset});
         }
     }
 
     // 6. Persist WAL first, then write table data, then fsync data.
     if (!walBuffer.empty()) {
         std::lock_guard<std::mutex> walLock(wal_mutex);
-        if (!appendWalBufferSync(getWALPath(), walBuffer)) {
+        if (walFD < 0) {
+            walFD = ::open(getWALPath().c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        }
+        if (walFD < 0 || !writeFully(walFD, walBuffer.data(), walBuffer.size())) {
             return false;
+        }
+        walPendingSyncBytes += walBuffer.size();
+        walPendingSyncBatches += 1;
+        if (shouldAdaptiveSync(walPendingSyncBytes, walPendingSyncBatches, walLastSyncTime,
+                               SYNC_THRESHOLD_BYTES, SYNC_THRESHOLD_BATCHES, SYNC_THRESHOLD_INTERVAL)) {
+            if (!syncFD(walFD)) {
+                return false;
+            }
+            walPendingSyncBytes = 0;
+            walPendingSyncBatches = 0;
+            walLastSyncTime = std::chrono::steady_clock::now();
         }
     }
     if (!batchBuffer.empty()) {
-        dataFile->write(batchBuffer.data(), batchBuffer.size());
-        dataFile->flush();
-        if (!dataFile->good() || !fsyncPath(getTablePath(query.tableName))) {
+        if (!writeFully(dataFd, batchBuffer.data(), batchBuffer.size())) {
             return false;
+        }
+        std::lock_guard<std::mutex> engineLock(engine_mutex);
+        size_t& pendingBytes = tablePendingSyncBytes[query.tableName];
+        size_t& pendingBatches = tablePendingSyncBatches[query.tableName];
+        auto& lastSyncTime = tableLastSyncTimes[query.tableName];
+        if (lastSyncTime.time_since_epoch().count() == 0) {
+            lastSyncTime = std::chrono::steady_clock::now();
+        }
+        pendingBytes += batchBuffer.size();
+        pendingBatches += 1;
+        if (shouldAdaptiveSync(pendingBytes, pendingBatches, lastSyncTime,
+                               SYNC_THRESHOLD_BYTES, SYNC_THRESHOLD_BATCHES, SYNC_THRESHOLD_INTERVAL)) {
+            if (!syncFD(dataFd)) {
+                return false;
+            }
+            pendingBytes = 0;
+            pendingBatches = 0;
+            lastSyncTime = std::chrono::steady_clock::now();
         }
     }
 
@@ -391,23 +728,19 @@ bool StorageEngine::insertBatch(const ParsedQuery& query) {
         metadata.hasKnownOffset = true;
     }
 
-    if (!batchBuffer.empty()) {
-        invalidateCachedPages(query.tableName);
-    }
-
     return true;
 }
 
 std::string StorageEngine::getTablePath(std::string tableName) {
-    return "data/tables/" + tableName + ".data"; //
+    return "data/tables/" + tableName + ".data";
 }
 
 std::string StorageEngine::getSchemaPath(std::string tableName) {
-    return "data/tables/" + tableName + ".schema"; //
+    return "data/tables/" + tableName + ".schema";
 }
 
 std::string StorageEngine::getWALPath() {
-    return "data/wal/redo.log"; //
+    return "data/wal/redo.log";
 }
 
 size_t StorageEngine::readCachedPage(const std::string& tableName, long offset, size_t pageSize, std::vector<char>& outData) {
@@ -422,16 +755,36 @@ size_t StorageEngine::readCachedPage(const std::string& tableName, long offset, 
         }
     }
 
-    std::ifstream file(getTablePath(tableName), std::ios::binary);
-    if (!file.is_open()) {
+    int tableFd = -1;
+    {
+        std::lock_guard<std::mutex> lock(engine_mutex);
+        auto fdIt = tableReadFDs.find(tableName);
+        if (fdIt == tableReadFDs.end() || fdIt->second < 0) {
+            int fd = ::open(getTablePath(tableName).c_str(), O_RDONLY);
+            if (fd < 0) {
+                outData.clear();
+                return 0;
+            }
+            tableReadFDs[tableName] = fd;
+            tableFd = fd;
+        } else {
+            tableFd = fdIt->second;
+        }
+    }
+
+    std::vector<char> pageData(pageSize);
+    ssize_t bytesRead = ::pread(tableFd, pageData.data(), pageSize, static_cast<off_t>(offset));
+    if (bytesRead < 0) {
+        std::lock_guard<std::mutex> lock(engine_mutex);
+        auto fdIt = tableReadFDs.find(tableName);
+        if (fdIt != tableReadFDs.end() && fdIt->second >= 0) {
+            ::close(fdIt->second);
+            fdIt->second = -1;
+        }
         outData.clear();
         return 0;
     }
-
-    file.seekg(offset);
-    std::vector<char> pageData(pageSize);
-    file.read(pageData.data(), static_cast<std::streamsize>(pageSize));
-    pageData.resize(static_cast<size_t>(file.gcount()));
+    pageData.resize(static_cast<size_t>(bytesRead));
     if (pageData.empty()) {
         outData.clear();
         return 0;
@@ -491,81 +844,40 @@ bool StorageEngine::getSchema(const std::string& tableName, std::vector<std::pai
 }
 
 void StorageEngine::flushTableDataStream(const std::string& tableName) {
-    std::lock_guard<std::mutex> lock(engine_mutex);
-    auto it = tableDataStreams.find(tableName);
-    if (it != tableDataStreams.end() && it->second && it->second->is_open()) {
-        it->second->flush();
+    {
+        std::lock_guard<std::mutex> engineLock(engine_mutex);
+        auto fdIt = tableWriteFDs.find(tableName);
+        auto pendingIt = tablePendingSyncBytes.find(tableName);
+        auto batchIt = tablePendingSyncBatches.find(tableName);
+        auto lastSyncIt = tableLastSyncTimes.find(tableName);
+        if (fdIt != tableWriteFDs.end() && pendingIt != tablePendingSyncBytes.end() &&
+            fdIt->second >= 0 && pendingIt->second > 0) {
+            if (syncFD(fdIt->second)) {
+                pendingIt->second = 0;
+                if (batchIt != tablePendingSyncBatches.end()) {
+                    batchIt->second = 0;
+                }
+                if (lastSyncIt != tableLastSyncTimes.end()) {
+                    lastSyncIt->second = std::chrono::steady_clock::now();
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> walLock(wal_mutex);
+        if (walFD >= 0 && walPendingSyncBytes > 0) {
+            if (syncFD(walFD)) {
+                walPendingSyncBytes = 0;
+                walPendingSyncBatches = 0;
+                walLastSyncTime = std::chrono::steady_clock::now();
+            }
+        }
     }
 }
 
-void StorageEngine::walWriterLoop() {
-    std::ofstream walFile(getWALPath(), std::ios::app | std::ios::binary);
-    if (!walFile.is_open()) {
-        std::lock_guard<std::mutex> lock(wal_mutex);
-        wal_writer_failed = true;
-        wal_space_cv.notify_all();
-        return;
-    }
-
-    constexpr size_t WAL_FLUSH_THRESHOLD_BYTES = 4 * 1024 * 1024;
-    constexpr auto WAL_FLUSH_INTERVAL = std::chrono::milliseconds(50);
-    size_t bytesSinceFlush = 0;
-    auto lastFlushTime = std::chrono::steady_clock::now();
-
-    while (true) {
-        std::deque<std::string> localQueue;
-        {
-            std::unique_lock<std::mutex> lock(wal_mutex);
-            wal_cv.wait_for(lock, std::chrono::milliseconds(10), [&]() {
-                return wal_stop_requested || !wal_queue.empty();
-            });
-
-            if (wal_queue.empty() && wal_stop_requested) {
-                break;
-            }
-
-            if (!wal_queue.empty()) {
-                localQueue.swap(wal_queue);
-                wal_queued_bytes = 0;
-                wal_space_cv.notify_all();
-            }
-        }
-
-        if (localQueue.empty()) {
-            continue;
-        }
-
-        for (const auto& buffer : localQueue) {
-            walFile.write(buffer.data(), buffer.size());
-            if (!walFile.good()) {
-                std::lock_guard<std::mutex> lock(wal_mutex);
-                wal_writer_failed = true;
-                wal_space_cv.notify_all();
-                return;
-            }
-            bytesSinceFlush += buffer.size();
-        }
-
-        auto now = std::chrono::steady_clock::now();
-        bool shouldFlush = bytesSinceFlush >= WAL_FLUSH_THRESHOLD_BYTES ||
-                           (now - lastFlushTime) >= WAL_FLUSH_INTERVAL;
-        if (shouldFlush) {
-            walFile.flush();
-            if (!walFile.good()) {
-                std::lock_guard<std::mutex> lock(wal_mutex);
-                wal_writer_failed = true;
-                wal_space_cv.notify_all();
-                return;
-            }
-            bytesSinceFlush = 0;
-            lastFlushTime = now;
-        }
-    }
-
-    walFile.flush();
-}
-
-// Optimization: Thread-safe Primary Index Lookup
+// Primary-key lookups are lock-protected because inserts publish offsets
+// concurrently with query execution.
 long StorageEngine::getOffsetFromIndex(const std::string& tableName, const std::string& primaryKey) {
     std::lock_guard<std::mutex> lock(engine_mutex); 
     auto it = primaryIndexes.find(tableName);
@@ -576,7 +888,8 @@ long StorageEngine::getOffsetFromIndex(const std::string& tableName, const std::
     return -1; 
 }
 
-// Warm-up: Populate indexes from disk on startup
+// Startup index warm-up scans only the primary-key column plus enough bytes to
+// skip the rest of each typed row.
 void StorageEngine::buildIndex(const std::string& tableName) {
     std::lock_guard<std::mutex> lock(getTableLock(tableName));
     {
@@ -596,6 +909,15 @@ void StorageEngine::buildIndex(const std::string& tableName) {
         while (schemaFile >> sName >> sType) schemaCache[tableName].push_back({sName, sType});
     }
     auto& schema = schemaCache[tableName];
+    std::vector<ParsedColumnType> parsedSchema;
+    parsedSchema.reserve(schema.size());
+    for (const auto& column : schema) {
+        ParsedColumnType parsedType = parseColumnType(column.second);
+        if (parsedType.kind == ColumnTypeKind::Unknown) {
+            return;
+        }
+        parsedSchema.push_back(parsedType);
+    }
 
     while (true) {
         long offset = file.tellg();
@@ -603,17 +925,20 @@ void StorageEngine::buildIndex(const std::string& tableName) {
         if (!file.read(reinterpret_cast<char*>(&expiry), sizeof(expiry))) break;
 
         for (size_t i = 0; i < schema.size(); ++i) {
-            uint32_t len;
-            if (!file.read(reinterpret_cast<char*>(&len), sizeof(len))) break;
+            const ParsedColumnType& columnType = parsedSchema[i];
             if (i == 0) { // Primary Key is always the first column
-                std::string pk(len, ' ');
-                file.read(&pk[0], len);
+                std::string pk;
+                if (!readTypedValue(file, static_cast<int>(columnType.kind), columnType.varcharLimit, pk)) {
+                    return;
+                }
                 {
                     std::lock_guard<std::mutex> engineLock(engine_mutex);
                     primaryIndexes[tableName][pk] = offset;
                 }
             } else {
-                file.seekg(len, std::ios::cur); 
+                if (!skipTypedValue(file, static_cast<int>(columnType.kind), columnType.varcharLimit)) {
+                    return;
+                }
             }
         }
     }
@@ -644,13 +969,8 @@ void StorageEngine::warmUpIndexes() {
     closedir(dir);
 }
 
-// WAL implementation for fault tolerance
-bool StorageEngine::writeToWAL(const std::string& tableName, const std::vector<std::string>& values) {
-    std::vector<std::vector<std::string>> batchValues = {values};
-    return writeBatchToWAL(tableName, batchValues);
-}
-
-// Table Creation logic
+// CREATE TABLE resets persistent files and clears any cached state tied to the
+// table so future reads and writes start from a clean slate.
 bool StorageEngine::createTable(const ParsedQuery& query) {
     std::lock_guard<std::mutex> tableLock(getTableLock(query.tableName));
 
@@ -658,7 +978,8 @@ bool StorageEngine::createTable(const ParsedQuery& query) {
         return false;
     }
 
-    std::unique_ptr<std::ofstream> oldStream;
+    int oldWriteFd = -1;
+    int oldReadFd = -1;
     {
         std::lock_guard<std::mutex> engineLock(engine_mutex);
         schemaCache.erase(query.tableName);
@@ -666,15 +987,27 @@ bool StorageEngine::createTable(const ParsedQuery& query) {
         primaryIndexes.erase(query.tableName);
         indexedTables.erase(query.tableName);
 
-        auto streamIt = tableDataStreams.find(query.tableName);
-        if (streamIt != tableDataStreams.end()) {
-            oldStream = std::move(streamIt->second);
-            tableDataStreams.erase(streamIt);
+        auto writeFdIt = tableWriteFDs.find(query.tableName);
+        if (writeFdIt != tableWriteFDs.end()) {
+            oldWriteFd = writeFdIt->second;
+            tableWriteFDs.erase(writeFdIt);
+        }
+        tablePendingSyncBytes.erase(query.tableName);
+        tablePendingSyncBatches.erase(query.tableName);
+        tableLastSyncTimes.erase(query.tableName);
+
+        auto readFdIt = tableReadFDs.find(query.tableName);
+        if (readFdIt != tableReadFDs.end()) {
+            oldReadFd = readFdIt->second;
+            tableReadFDs.erase(readFdIt);
         }
     }
 
-    if (oldStream && oldStream->is_open()) {
-        oldStream->close();
+    if (oldWriteFd >= 0) {
+        ::close(oldWriteFd);
+    }
+    if (oldReadFd >= 0) {
+        ::close(oldReadFd);
     }
 
     std::ofstream schemaFile(getSchemaPath(query.tableName), std::ios::out | std::ios::trunc);
@@ -691,18 +1024,184 @@ bool StorageEngine::createTable(const ParsedQuery& query) {
     return true;
 }
 
+// WAL recovery replays any committed typed rows that were not yet reflected in
+// the table file at the time of the previous shutdown/crash.
 void StorageEngine::recoverFromWAL() {
-    std::cout << "FlexQL: Checking WAL for pending transactions..." << std::endl;
-
     std::ifstream walFile(getWALPath(), std::ios::binary);
     if (!walFile.is_open()) {
         return;
     }
 
+    walFile.seekg(0, std::ios::end);
+    std::streamoff walSize = walFile.tellg();
+    if (walSize <= 0) {
+        walFile.close();
+        return;
+    }
+    walFile.seekg(0, std::ios::beg);
+
+    std::cout << "FlexQL: Checking WAL for pending transactions..." << std::endl;
+
     std::unordered_map<std::string, std::unique_ptr<std::ofstream>> recoveryStreams;
     std::unordered_map<std::string, long> recoveryOffsets;
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> recoverySchemas;
+    std::unordered_set<std::string> preparedTables;
+    std::unordered_set<std::string> touchedTables;
+    size_t recoveredRows = 0;
+
+    auto prepareRecoveryTable = [&](const std::string& tableName) -> bool {
+        if (preparedTables.find(tableName) != preparedTables.end()) {
+            return true;
+        }
+
+        buildIndex(tableName);
+
+        std::vector<std::pair<std::string, std::string>> schema;
+        if (!getSchema(tableName, schema) || schema.empty()) {
+            return false;
+        }
+
+        auto stream = std::make_unique<std::ofstream>(getTablePath(tableName), std::ios::app | std::ios::binary);
+        if (!stream || !stream->is_open()) {
+            return false;
+        }
+
+        struct stat stat_buf;
+        long currentOffset = 0;
+        if (stat(getTablePath(tableName).c_str(), &stat_buf) == 0) {
+            currentOffset = static_cast<long>(stat_buf.st_size);
+        }
+
+        recoverySchemas[tableName] = std::move(schema);
+        recoveryOffsets[tableName] = currentOffset;
+        recoveryStreams[tableName] = std::move(stream);
+        preparedTables.insert(tableName);
+        return true;
+    };
+
+    auto applyRecoveredRow = [&](const std::string& tableName, std::time_t expiry, const std::vector<std::string>& rowValues) -> bool {
+        if (rowValues.empty()) {
+            return true;
+        }
+        if (!prepareRecoveryTable(tableName)) {
+            return true;
+        }
+
+        auto schemaIt = recoverySchemas.find(tableName);
+        if (schemaIt == recoverySchemas.end() || rowValues.size() != schemaIt->second.size()) {
+            return true;
+        }
+
+        if (getOffsetFromIndex(tableName, rowValues[0]) != -1) {
+            return true;
+        }
+
+        std::ofstream* dataFile = recoveryStreams[tableName].get();
+        if (!dataFile || !dataFile->is_open()) {
+            return true;
+        }
+
+        long rowOffset = recoveryOffsets[tableName];
+        long currentOffset = rowOffset;
+        std::string recoveredRowBuffer;
+        recoveredRowBuffer.reserve(sizeof(expiry) + rowValues.size() * 16);
+        appendBinary(recoveredRowBuffer, expiry);
+        for (size_t i = 0; i < rowValues.size(); ++i) {
+            ParsedColumnType columnType = parseColumnType(schemaIt->second[i].second);
+            if (!appendTypedValue(recoveredRowBuffer, rowValues[i], static_cast<int>(columnType.kind), columnType.varcharLimit)) {
+                return true;
+            }
+        }
+
+        dataFile->write(recoveredRowBuffer.data(), static_cast<std::streamsize>(recoveredRowBuffer.size()));
+        currentOffset += static_cast<long>(recoveredRowBuffer.size());
+
+        {
+            std::lock_guard<std::mutex> engineLock(engine_mutex);
+            ParsedColumnType primaryType = parseColumnType(schemaIt->second[0].second);
+            primaryIndexes[tableName][normalizeTypedValueForIndex(rowValues[0], static_cast<int>(primaryType.kind))] = rowOffset;
+            tableInsertMetadata[tableName].hasKnownOffset = true;
+            tableInsertMetadata[tableName].nextDataOffset = currentOffset;
+        }
+
+        recoveryOffsets[tableName] = currentOffset;
+        touchedTables.insert(tableName);
+        ++recoveredRows;
+        return true;
+    };
 
     while (true) {
+        std::streampos recordStart = walFile.tellg();
+        char magic[kBatchWalMagicSize];
+        if (!walFile.read(magic, kBatchWalMagicSize)) {
+            break;
+        }
+
+        if (std::memcmp(magic, kBatchWalMagic, kBatchWalMagicSize) == 0) {
+            uint32_t tableNameLength = 0;
+            uint32_t rowCount = 0;
+            if (!walFile.read(reinterpret_cast<char*>(&tableNameLength), sizeof(tableNameLength))) {
+                break;
+            }
+
+            std::string tableName(tableNameLength, '\0');
+            if (!walFile.read(&tableName[0], tableNameLength) ||
+                !walFile.read(reinterpret_cast<char*>(&rowCount), sizeof(rowCount))) {
+                break;
+            }
+
+            if (!prepareRecoveryTable(tableName)) {
+                break;
+            }
+
+            const auto& schema = recoverySchemas[tableName];
+            std::vector<ParsedColumnType> parsedSchema;
+            parsedSchema.reserve(schema.size());
+            for (const auto& column : schema) {
+                ParsedColumnType parsedType = parseColumnType(column.second);
+                if (parsedType.kind == ColumnTypeKind::Unknown) {
+                    break;
+                }
+                parsedSchema.push_back(parsedType);
+            }
+            if (parsedSchema.size() != schema.size()) {
+                break;
+            }
+
+            bool completeBatch = true;
+            for (uint32_t rowIdx = 0; rowIdx < rowCount; ++rowIdx) {
+                std::time_t expiry = 0;
+                if (!walFile.read(reinterpret_cast<char*>(&expiry), sizeof(expiry))) {
+                    completeBatch = false;
+                    break;
+                }
+
+                std::vector<std::string> rowValues;
+                rowValues.reserve(parsedSchema.size());
+                for (const auto& parsedType : parsedSchema) {
+                    std::string value;
+                    if (!readTypedValue(walFile, static_cast<int>(parsedType.kind), parsedType.varcharLimit, value)) {
+                        completeBatch = false;
+                        break;
+                    }
+                    rowValues.push_back(std::move(value));
+                }
+                if (!completeBatch) {
+                    break;
+                }
+
+                applyRecoveredRow(tableName, expiry, rowValues);
+            }
+
+            if (!completeBatch) {
+                break;
+            }
+            continue;
+        }
+
+        walFile.clear();
+        walFile.seekg(recordStart);
+
         uint32_t tableNameLength = 0;
         if (!walFile.read(reinterpret_cast<char*>(&tableNameLength), sizeof(tableNameLength))) {
             break;
@@ -714,12 +1213,9 @@ void StorageEngine::recoverFromWAL() {
         }
 
         std::time_t expiry = 0;
-        if (!walFile.read(reinterpret_cast<char*>(&expiry), sizeof(expiry))) {
-            break;
-        }
-
         uint32_t valueCount = 0;
-        if (!walFile.read(reinterpret_cast<char*>(&valueCount), sizeof(valueCount))) {
+        if (!walFile.read(reinterpret_cast<char*>(&expiry), sizeof(expiry)) ||
+            !walFile.read(reinterpret_cast<char*>(&valueCount), sizeof(valueCount))) {
             break;
         }
 
@@ -739,106 +1235,29 @@ void StorageEngine::recoverFromWAL() {
             }
             rowValues.push_back(std::move(value));
         }
-        if (!completeRecord || rowValues.empty()) {
+        if (!completeRecord) {
             break;
         }
 
-        buildIndex(tableName);
-        if (getOffsetFromIndex(tableName, rowValues[0]) != -1) {
-            continue;
-        }
-
-        std::vector<std::pair<std::string, std::string>> schema;
-        if (!getSchema(tableName, schema) || rowValues.size() != schema.size()) {
-            continue;
-        }
-
-        auto streamIt = recoveryStreams.find(tableName);
-        if (streamIt == recoveryStreams.end()) {
-            recoveryStreams[tableName] = std::make_unique<std::ofstream>(getTablePath(tableName), std::ios::app | std::ios::binary);
-            streamIt = recoveryStreams.find(tableName);
-            struct stat stat_buf;
-            if (stat(getTablePath(tableName).c_str(), &stat_buf) == 0) {
-                recoveryOffsets[tableName] = static_cast<long>(stat_buf.st_size);
-            } else {
-                recoveryOffsets[tableName] = 0;
-            }
-        }
-
-        std::ofstream* dataFile = streamIt->second.get();
-        if (!dataFile || !dataFile->is_open()) {
-            continue;
-        }
-
-        long currentOffset = recoveryOffsets[tableName];
-        dataFile->write(reinterpret_cast<const char*>(&expiry), sizeof(expiry));
-        for (const auto& value : rowValues) {
-            uint32_t valueLength = static_cast<uint32_t>(value.length());
-            dataFile->write(reinterpret_cast<const char*>(&valueLength), sizeof(valueLength));
-            dataFile->write(value.data(), valueLength);
-            currentOffset += static_cast<long>(sizeof(valueLength) + valueLength);
-        }
-        currentOffset += static_cast<long>(sizeof(expiry));
-        dataFile->flush();
-
-        {
-            std::lock_guard<std::mutex> engineLock(engine_mutex);
-            primaryIndexes[tableName][rowValues[0]] = recoveryOffsets[tableName];
-            tableInsertMetadata[tableName].hasKnownOffset = true;
-            tableInsertMetadata[tableName].nextDataOffset = currentOffset;
-        }
-        recoveryOffsets[tableName] = currentOffset;
+        applyRecoveredRow(tableName, expiry, rowValues);
     }
 
     for (auto& entry : recoveryStreams) {
         if (entry.second && entry.second->is_open()) {
             entry.second->flush();
-            fsyncPath(getTablePath(entry.first));
+            syncPathFD(getTablePath(entry.first));
             entry.second->close();
         }
     }
 
     std::ofstream truncateWal(getWALPath(), std::ios::binary | std::ios::trunc);
     truncateWal.close();
-}
 
-bool StorageEngine::writeBatchToWAL(const std::string& tableName, const std::vector<std::vector<std::string>>& batch) {
-    std::string walBuffer;
-    uint32_t tLen = tableName.length();
-    walBuffer.reserve(batch.size() * (sizeof(uint32_t) * 2 + tableName.size() + 64));
-
-    for (const auto& row : batch) {
-        // [TableLen][TableName][NumValues]
-        walBuffer.append(reinterpret_cast<const char*>(&tLen), sizeof(tLen));
-        walBuffer.append(tableName);
-
-        uint32_t vCount = row.size();
-        walBuffer.append(reinterpret_cast<const char*>(&vCount), sizeof(vCount));
-
-        for (const auto& v : row) {
-            uint32_t vLen = v.length();
-            walBuffer.append(reinterpret_cast<const char*>(&vLen), sizeof(vLen));
-            walBuffer.append(v);
-        }
+    for (const auto& tableName : touchedTables) {
+        invalidateCachedPages(tableName);
     }
 
-    if (walBuffer.empty()) {
-        return true;
+    if (recoveredRows > 0) {
+        std::cout << "FlexQL: Recovered " << recoveredRows << " row(s) from WAL." << std::endl;
     }
-
-    {
-        std::unique_lock<std::mutex> walLock(wal_mutex);
-        wal_space_cv.wait(walLock, [&]() {
-            return wal_stop_requested || wal_writer_failed ||
-                   wal_queued_bytes + walBuffer.size() <= MAX_WAL_QUEUED_BYTES;
-        });
-        if (wal_stop_requested || wal_writer_failed) {
-            return false;
-        }
-
-        wal_queued_bytes += walBuffer.size();
-        wal_queue.push_back(std::move(walBuffer));
-    }
-    wal_cv.notify_one();
-    return true;
 }

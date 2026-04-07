@@ -1,29 +1,56 @@
 #include <iostream>
 #include <thread>
-#include <vector>
+#include <cerrno>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <cstring>
 #include <string>
-#include <sstream>
 
-// Include our custom modules [cite: 324-344]
-#include "../../include/flexql.h"
 #include "../../include/parser/parser.hpp"
 #include "../include/storage/storage.hpp"
 
-// Define the global instance that select.cpp and handle_client use
+// The storage engine is shared by request handlers and the SELECT executor.
 StorageEngine g_storageEngine;
 
-// External function declaration (Implemented in src/storage/select.cpp)
+// SELECT execution lives in a separate translation unit to keep the server
+// request loop focused on protocol handling.
 bool executeSelect(const ParsedQuery& query, int (*callback)(void*, int, char**, char**), void* arg);
 
-/**
- * Server-side callback that serializes row data to the client socket [cite: 164-168, 171-177].
- */
+thread_local bool g_clientAbortedQuery = false;
+thread_local std::string g_controlBuffer;
+
+static bool consumeAbortSignal(int client_socket) {
+    char control[256];
+    while (true) {
+        ssize_t bytes = recv(client_socket, control, sizeof(control), MSG_DONTWAIT);
+        if (bytes <= 0) {
+            if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                return false;
+            }
+            return false;
+        }
+
+        g_controlBuffer.append(control, static_cast<size_t>(bytes));
+        if (g_controlBuffer.find("ABORT\n") != std::string::npos) {
+            g_controlBuffer.clear();
+            return true;
+        }
+
+        if (g_controlBuffer.size() > 64) {
+            g_controlBuffer.erase(0, g_controlBuffer.size() - 64);
+        }
+    }
+}
 
 int server_send_row(void* arg, int colCount, char** vals, char** cols) {
     int client_socket = *static_cast<int*>(arg);
+    if (consumeAbortSignal(client_socket)) {
+        g_clientAbortedQuery = true;
+        return 1;
+    }
+
     std::string row_payload = "ROW ";
     row_payload += std::to_string(colCount);
     row_payload += " ";
@@ -40,8 +67,11 @@ int server_send_row(void* arg, int colCount, char** vals, char** cols) {
     }
 
     row_payload += "\n";
-    send(client_socket, row_payload.c_str(), row_payload.length(), MSG_NOSIGNAL);
-    return 0;
+    if (send(client_socket, row_payload.c_str(), row_payload.length(), MSG_NOSIGNAL) < 0) {
+        g_clientAbortedQuery = true;
+        return 1;
+    }
+    return consumeAbortSignal(client_socket) ? (g_clientAbortedQuery = true, 1) : 0;
 }
 
 static void send_result(int client_socket, const std::string& message) {
@@ -62,18 +92,17 @@ static bool shouldLogQuery(const ParsedQuery& query) {
     return query.type != CommandType::INSERT;
 }
 
-/**
- * Handles communication with a single connected client [cite: 25-30, 90-91].
- */
 void handle_client(int client_socket) {
-    char buffer[4096];
+    constexpr size_t READ_BUFFER_SIZE = 1024 * 1024;
+    std::vector<char> buffer(READ_BUFFER_SIZE);
     std::string pending;
+    pending.reserve(READ_BUFFER_SIZE);
     
     while (true) {
-        int read_bytes = read(client_socket, buffer, sizeof(buffer));
+        int read_bytes = read(client_socket, buffer.data(), buffer.size());
         if (read_bytes <= 0) break;
 
-        pending.append(buffer, read_bytes);
+        pending.append(buffer.data(), read_bytes);
 
         size_t pos = std::string::npos;
         while ((pos = pending.find(';')) != std::string::npos) {
@@ -99,7 +128,13 @@ void handle_client(int client_socket) {
                 }
             } 
             else if (query.type == CommandType::SELECT) {
+                g_clientAbortedQuery = false;
+                g_controlBuffer.clear();
                 if (!executeSelect(query, server_send_row, &client_socket)) {
+                    if (g_clientAbortedQuery) {
+                        send_result(client_socket, "OK\nEND\n");
+                        continue;
+                    }
                     send_result(client_socket, "ERROR: Column or table not found.\nEND\n");
                 } else {
                     send_result(client_socket, "OK\nEND\n");
@@ -115,12 +150,9 @@ void handle_client(int client_socket) {
     std::cout << "Client connection closed.\n";
 }
 
-/**
- * Main Server Entry Point [cite: 24, 89-91].
- */
 int main() {
-    // Perform fault tolerance recovery before accepting connections 
-    // g_storageEngine.recoverFromWAL();
+    // recoverFromWAL() runs in the storage engine constructor; warmUpIndexes()
+    // rebuilds in-memory primary-key maps for existing table files.
     g_storageEngine.warmUpIndexes();
 
     int server_fd;
@@ -140,7 +172,7 @@ int main() {
 
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = INADDR_ANY;
-    address.sin_port = htons(9000); // [cite: 7, 123]
+    address.sin_port = htons(9000); 
 
     if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
         perror("Bind failed");
@@ -162,8 +194,14 @@ int main() {
             continue;
         }
 
+        int socketOpt = 1;
+        int socketBufferSize = 4 * 1024 * 1024;
+        setsockopt(new_socket, IPPROTO_TCP, TCP_NODELAY, &socketOpt, sizeof(socketOpt));
+        setsockopt(new_socket, SOL_SOCKET, SO_RCVBUF, &socketBufferSize, sizeof(socketBufferSize));
+        setsockopt(new_socket, SOL_SOCKET, SO_SNDBUF, &socketBufferSize, sizeof(socketBufferSize));
+
         std::cout << "New client connected!\n";
-        // Multithreaded server handling multiple simultaneous clients [cite: 30, 90-91]
+        // Multithreaded server handling multiple simultaneous clients
         std::thread(handle_client, new_socket).detach();
     }
 

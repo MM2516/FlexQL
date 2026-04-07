@@ -7,6 +7,7 @@
 
 enum class CommandType { CREATE, INSERT, SELECT, UNKNOWN };
 
+// ParsedQuery captures only the SQL subset required by the project.
 struct ParsedQuery {
     CommandType type = CommandType::UNKNOWN;
     std::string tableName;

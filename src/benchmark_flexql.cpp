@@ -3,13 +3,15 @@
 #include <string>
 #include <sstream>
 #include <vector>
-#include "flexql.h"
+#include "../include/flexql.h"
 
 using namespace std;
 using namespace std::chrono;
 
-static const long long DEFAULT_INSERT_ROWS = 10LL; // 100k rows by default for insertion benchmark
-static const int INSERT_BATCH_SIZE = 1000; // if you implement batch inserts in flexql, you can increase this for better performance
+// The benchmark harness stresses both the write path and the required SQL
+// subset checks used by the project evaluation.
+static const long long DEFAULT_INSERT_ROWS = 10LL;
+static const int INSERT_BATCH_SIZE = 25000;
 
 struct QueryStats {
     long long rows = 0;

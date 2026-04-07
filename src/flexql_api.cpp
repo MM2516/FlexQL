@@ -12,7 +12,21 @@ struct FlexQL {
     int sock;
 };
 
-// Helper to parse [length]:[value] tokens from the server response
+// The C API reports server errors by allocating a message string that callers
+// release through flexql_free().
+static int set_error_message(char **errmsg, const char *message) {
+    if (errmsg) {
+        *errmsg = strdup(message);
+    }
+    return FLEXQL_ERROR;
+}
+
+static void send_abort_signal(int sock) {
+    static const char kAbortMessage[] = "ABORT\n";
+    send(sock, kAbortMessage, sizeof(kAbortMessage) - 1, MSG_NOSIGNAL);
+}
+
+// Server row packets encode each column name/value as [length]:[payload].
 static bool parse_length_prefixed_token(const std::string &text, size_t &pos, std::string &out) {
     size_t colon = text.find(':', pos);
     if (colon == std::string::npos || colon == pos) return false;
@@ -35,7 +49,7 @@ static bool parse_length_prefixed_token(const std::string &text, size_t &pos, st
     return true;
 }
 
-// Parses the payload following "ROW [count] "
+// Parses a single "ROW <count> ..." server packet into callback-friendly data.
 static bool parse_row_payload(const std::string &payload, std::vector<std::string> &values, std::vector<std::string> &columnNames) {
     values.clear();
     columnNames.clear();
@@ -61,7 +75,10 @@ static bool parse_row_payload(const std::string &payload, std::vector<std::strin
 }
 
 int flexql_open(const char *host, int port, FlexQL **outDb) {
-    if (!host || !outDb) return FLEXQL_ERROR;
+    if (!host || !outDb || port <= 0 || port > 65535) {
+        return FLEXQL_ERROR;
+    }
+    *outDb = nullptr;
 
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
@@ -92,26 +109,43 @@ int flexql_open(const char *host, int port, FlexQL **outDb) {
     if (sock < 0) return FLEXQL_ERROR;
 
     *outDb = (FlexQL*)malloc(sizeof(FlexQL));
+    if (!*outDb) {
+        close(sock);
+        return FLEXQL_ERROR;
+    }
     (*outDb)->sock = sock;
     return FLEXQL_OK;
 }
 
 int flexql_exec(FlexQL *db, const char *sql, int (*callback)(void*, int, char**, char**), void *arg, char **errmsg) {
-    if (!db || !sql) return FLEXQL_ERROR;
+    if (errmsg) {
+        *errmsg = nullptr;
+    }
+    if (!db) {
+        return set_error_message(errmsg, "ERROR: Invalid database handle.");
+    }
+    if (!sql) {
+        return set_error_message(errmsg, "ERROR: SQL statement is NULL.");
+    }
 
     // Send SQL command to server
-    if (send(db->sock, sql, strlen(sql), 0) < 0) return FLEXQL_ERROR;
+    if (send(db->sock, sql, strlen(sql), 0) < 0) {
+        return set_error_message(errmsg, "ERROR: Failed to send SQL to server.");
+    }
 
     std::string pending;
     char buffer[4096];
     bool done = false;
     bool hasError = false;
     std::string errorText;
+    bool callbackAborted = false;
 
     // Receive and process response until "END" is encountered
     while (!done) {
         int valread = read(db->sock, buffer, sizeof(buffer) - 1);
-        if (valread <= 0) break;
+        if (valread <= 0) {
+            break;
+        }
         buffer[valread] = '\0';
         pending.append(buffer, valread);
 
@@ -130,32 +164,42 @@ int flexql_exec(FlexQL *db, const char *sql, int (*callback)(void*, int, char**,
                 continue;
             }
             // If row data starts with "ROW ", parse it and trigger callback
-            if (callback && line.rfind("ROW ", 0) == 0) {
+            if (!callbackAborted && callback && line.rfind("ROW ", 0) == 0) {
                 std::vector<std::string> values, columnNames;
-                if (parse_row_payload(line.substr(4), values, columnNames)) {
-                    std::vector<char*> argv, col;
-                    for (size_t i = 0; i < values.size(); ++i) {
-                        argv.push_back(const_cast<char*>(values[i].c_str()));
-                        col.push_back(const_cast<char*>(columnNames[i].c_str()));
-                    }
-                    callback(arg, (int)argv.size(), argv.data(), col.data());
+                if (!parse_row_payload(line.substr(4), values, columnNames)) {
+                    return set_error_message(errmsg, "ERROR: Malformed row response from server.");
+                }
+
+                std::vector<char*> argv, col;
+                for (size_t i = 0; i < values.size(); ++i) {
+                    argv.push_back(const_cast<char*>(values[i].c_str()));
+                    col.push_back(const_cast<char*>(columnNames[i].c_str()));
+                }
+
+                if (callback(arg, (int)argv.size(), argv.data(), col.data()) == 1) {
+                    callbackAborted = true;
+                    send_abort_signal(db->sock);
                 }
             }
         }
     }
 
-    if (hasError && errmsg) {
-        *errmsg = strdup(errorText.c_str());
-        return FLEXQL_ERROR;
+    if (hasError) {
+        return set_error_message(errmsg, errorText.c_str());
     }
-    return done ? FLEXQL_OK : FLEXQL_ERROR;
+    if (!done) {
+        return set_error_message(errmsg, "ERROR: Connection closed before response completed.");
+    }
+    return FLEXQL_OK;
 }
 
 int flexql_close(FlexQL *db) {
-    if (db) {
-        close(db->sock);
-        free(db);
+    if (!db) {
+        return FLEXQL_ERROR;
     }
+
+    close(db->sock);
+    free(db);
     return FLEXQL_OK;
 }
 
