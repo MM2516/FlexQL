@@ -47,14 +47,14 @@ The parser supports a single `WHERE` condition, as required by the project scope
 
 ## Project Structure
 
-- [src/server/main.cpp](/home/minali-manhar/Desktop/flexql/src/server/main.cpp): multithreaded server and protocol handling
-- [src/flexql_api.cpp](/home/minali-manhar/Desktop/flexql/src/flexql_api.cpp): public C API implementation
-- [src/parser/parser.cpp](/home/minali-manhar/Desktop/flexql/src/parser/parser.cpp): SQL subset parser
-- [src/storage/storage.cpp](/home/minali-manhar/Desktop/flexql/src/storage/storage.cpp): storage engine, WAL, indexing, table persistence
-- [src/storage/select.cpp](/home/minali-manhar/Desktop/flexql/src/storage/select.cpp): SELECT and JOIN execution
-- [src/client/main.cpp](/home/minali-manhar/Desktop/flexql/src/client/main.cpp): interactive REPL client
-- [src/benchmark_flexql.cpp](/home/minali-manhar/Desktop/flexql/src/benchmark_flexql.cpp): benchmark and correctness driver
-- [DESIGN.md](/home/minali-manhar/Desktop/flexql/DESIGN.md): design document
+- [src/server/main.cpp]: multithreaded server and protocol handling
+- [src/flexql_api.cpp]: public C API implementation
+- [src/parser/parser.cpp]: SQL subset parser
+- [src/storage/storage.cpp]: storage engine, WAL, indexing, table persistence
+- [src/storage/select.cpp]: SELECT and JOIN execution
+- [src/client/main.cpp]: interactive REPL client
+- [src/benchmark_flexql.cpp]: benchmark and correctness driver
+- [DESIGN.md]: design document
 
 ## Build
 
@@ -133,7 +133,7 @@ Run only correctness tests:
 Run correctness tests plus an insert benchmark:
 
 ```bash
-./benchmark 100000
+./benchmark 200000
 ./benchmark 1000000
 ./benchmark 10000000
 ```
@@ -155,7 +155,7 @@ The benchmark:
 
 ## Design Document
 
-The full design discussion is in [DESIGN.md](/home/minali-manhar/Desktop/flexql/DESIGN.md).
+The full design discussion is in [DESIGN.md].
 
 It covers:
 
@@ -169,22 +169,14 @@ It covers:
 
 ## Performance Results
 
-Record your final measured results here before submission.
+Final measured results here before submission.
 
-Suggested command set:
+command set:
 
 ```bash
-./benchmark 100000
+./benchmark --unit-test
+./benchmark 200000
 ./benchmark 1000000
 ./benchmark 10000000
 ```
 
-Example reporting table:
-
-| Rows inserted | Elapsed (ms) | Throughput (rows/sec) | Notes |
-|---|---:|---:|---|
-| 100,000 | TODO | TODO | Fill after final benchmark run |
-| 1,000,000 | TODO | TODO | Fill after final benchmark run |
-| 10,000,000 | TODO | TODO | Fill after final benchmark run |
-
-If you include results in the final submission, note the hardware and whether the run was performed on a clean data directory.
