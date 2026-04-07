@@ -169,7 +169,7 @@ It covers:
 
 ## Performance Results
 
-Final measured results here before submission.
+Final measured results in performance folder.
 
 command set:
 
